@@ -1,8 +1,10 @@
 import os
 import sys
 import time
+import queue
 import base64
 import tempfile
+import threading
 import subprocess
 import traceback
 from contextlib import contextmanager
@@ -21,11 +23,8 @@ import runpod
 
 MODEL_DIR = "/app/checkpoints"
 
-OUTPUT_CRF = os.environ.get("OUTPUT_CRF", "17")
-
-# Do not reuse OUTPUT_PRESET: older deployments may contain "p4",
-# which is an NVENC preset, not a libx264 preset.
-X264_PRESET = os.environ.get("X264_PRESET", "fast")
+OUTPUT_CRF = os.environ.get("OUTPUT_CRF", "20")
+X264_PRESET = os.environ.get("X264_PRESET", "veryfast")
 
 VALID_X264_PRESETS = {
     "ultrafast", "superfast", "veryfast", "faster", "fast",
@@ -34,12 +33,16 @@ VALID_X264_PRESETS = {
 if X264_PRESET not in VALID_X264_PRESETS:
     raise ValueError(f"Invalid X264_PRESET: {X264_PRESET}")
 
+# 6.8 MB raw -> ~9.1 MB base64 (safely under RunPod /run's 10 MB cap)
+MAX_OUTPUT_MB = float(os.environ.get("MAX_OUTPUT_MB", "6.8"))
+MAX_OUTPUT_BYTES = int(MAX_OUTPUT_MB * 1024 * 1024)
+
 ENHANCE_BLEND = float(os.environ.get("ENHANCE_BLEND", "0.25"))
 MATCH_THRESHOLD = float(os.environ.get("MATCH_THRESHOLD", "0.40"))
 DETECTION_THRESHOLD = float(os.environ.get("DETECTION_THRESHOLD", "0.35"))
 LOG_EVERY_FRAMES = max(1, int(os.environ.get("LOG_EVERY_FRAMES", "25")))
 
-cv2.setNumThreads(1)
+cv2.setNumThreads(4)
 
 print("=== Initialising face-swap worker ===", flush=True)
 
@@ -84,7 +87,6 @@ occ_session = ort.InferenceSession(
     providers=PROVIDERS,
 )
 
-# Load the enhancer only when an enhanced job actually needs it.
 enh_session = None
 enh_input_name = None
 enh_size = None
@@ -209,17 +211,13 @@ def occlusion_mask(crop_bgr):
             f"Unexpected occluder output shape: {output.shape}"
         )
 
-    mask = cv2.resize(
-        mask, (crop_bgr.shape[1], crop_bgr.shape[0])
-    )
+    mask = cv2.resize(mask, (crop_bgr.shape[1], crop_bgr.shape[0]))
     mask = cv2.GaussianBlur(mask, (0, 0), 3)
     mask = (np.clip(mask, 0.4, 1.0) - 0.4) * 1.6
     return np.clip(mask, 0, 1)
 
 
 def paste_crop(frame, crop, mask, matrix):
-    # Restrict compositing to the affected region instead of creating
-    # full-frame float arrays for every face.
     inverse = cv2.invertAffineTransform(matrix)
 
     height, width = crop.shape[:2]
@@ -329,7 +327,7 @@ def load_enhancer():
     ) * enh_size
 
 
-def enhance_face(swapped, original, face):
+def enhance_face(swapped, face):
     blend = float(np.clip(ENHANCE_BLEND, 0, 1))
     if blend == 0:
         return swapped
@@ -344,13 +342,6 @@ def enhance_face(swapped, original, face):
 
     crop = cv2.warpAffine(
         swapped,
-        matrix,
-        (enh_size, enh_size),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_REPLICATE,
-    )
-    original_crop = cv2.warpAffine(
-        original,
         matrix,
         (enh_size, enh_size),
         flags=cv2.INTER_LINEAR,
@@ -372,11 +363,7 @@ def enhance_face(swapped, original, face):
         crop.astype(np.float32) * (1.0 - blend)
         + result.astype(np.float32) * blend
     )
-    mask = np.minimum(
-        box_mask(enh_size, 0.25),
-        occlusion_mask(original_crop),
-    )
-    return paste_crop(swapped, mixed, mask, matrix)
+    return paste_crop(swapped, mixed, box_mask(enh_size, 0.25), matrix)
 
 
 def apply_swaps(frame, targets, enhance, stats):
@@ -396,16 +383,13 @@ def apply_swaps(frame, targets, enhance, stats):
         if similarities[best_index] < MATCH_THRESHOLD:
             continue
 
-        # Retain unmodified pixels for the enhancer's occlusion mask.
-        original = frame.copy() if enhance else None
-
         frame = swap_face(
             frame, face, targets[best_index]["source_face"], stats
         )
 
         if enhance:
             with timed(stats, "enhance"):
-                frame = enhance_face(frame, original, face)
+                frame = enhance_face(frame, face)
 
         swapped_count += 1
 
@@ -519,6 +503,49 @@ def ffmpeg_error(log_file):
     return log_file.read().decode("utf-8", errors="replace")[-6000:]
 
 
+def shrink_mp4_to_limit(output_path, duration_sec):
+    size_bytes = os.path.getsize(output_path)
+    if size_bytes <= MAX_OUTPUT_BYTES:
+        return
+
+    audio_kbps = 64
+    target_mb = MAX_OUTPUT_MB * 0.92
+    video_kbps = max(200, int((target_mb * 8192) / max(duration_sec, 1.0)) - audio_kbps)
+    shrunk_path = output_path + ".shrunk.mp4"
+
+    print(
+        f"SHRINKING OUTPUT: {size_bytes} bytes > {MAX_OUTPUT_BYTES} bytes, "
+        f"re-encoding at {video_kbps}k...",
+        flush=True,
+    )
+
+    res = subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", output_path,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-b:v", f"{video_kbps}k",
+            "-maxrate", f"{video_kbps}k",
+            "-bufsize", f"{video_kbps * 2}k",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", f"{audio_kbps}k",
+            "-movflags", "+faststart",
+            shrunk_path,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=180,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            "Size-cap re-encode failed:\n"
+            + res.stderr.decode("utf-8", errors="replace")[-4000:]
+        )
+    os.replace(shrunk_path, output_path)
+
+
 def encode_video(path, output_path, targets, enhance, stats):
     cap = cv2.VideoCapture(path)
     proc = None
@@ -535,22 +562,25 @@ def encode_video(path, output_path, targets, enhance, stats):
             fps = 25.0
 
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        ok, frame = cap.read()
+        ok, first_frame = cap.read()
         if not ok:
             raise ValueError("Cannot read the first video frame.")
 
-        height, width = frame.shape[:2]
+        height, width = first_frame.shape[:2]
         width -= width % 2
         height -= height % 2
 
         if width < 2 or height < 2:
             raise ValueError("Invalid video dimensions.")
 
+        est_duration = max((total if total > 0 else 1500) / fps, 1.0)
+        audio_kbps = 96
+        video_kbps = max(250, int((MAX_OUTPUT_MB * 8192) / est_duration) - audio_kbps)
+
         print(
             f"VIDEO START: {width}x{height}, fps={fps:.3f}, "
-            f"frames={total}, encoder=libx264, "
-            f"preset={X264_PRESET}, crf={OUTPUT_CRF}, "
-            f"enhance={enhance}",
+            f"frames={total}, encoder=libx264, preset={X264_PRESET}, "
+            f"crf={OUTPUT_CRF}, max_kbps={video_kbps}, enhance={enhance}",
             flush=True,
         )
 
@@ -567,15 +597,34 @@ def encode_video(path, output_path, targets, enhance, stats):
             "-c:v", "libx264",
             "-preset", X264_PRESET,
             "-crf", OUTPUT_CRF,
+            "-maxrate", f"{video_kbps}k",
+            "-bufsize", f"{video_kbps * 2}k",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
-            "-b:a", "192k",
+            "-b:a", f"{audio_kbps}k",
             "-shortest",
             "-movflags", "+faststart",
             output_path,
         ]
 
-        # A file prevents stderr-pipe backpressure and retains errors.
+        read_q = queue.Queue(maxsize=16)
+        write_q = queue.Queue(maxsize=16)
+        stop_event = threading.Event()
+        thread_errors = []
+
+        def reader():
+            try:
+                read_q.put(first_frame)
+                while not stop_event.is_set():
+                    ok_r, f = cap.read()
+                    if not ok_r:
+                        break
+                    read_q.put(f)
+            except Exception as exc:
+                thread_errors.append(exc)
+            finally:
+                read_q.put(None)
+
         with tempfile.TemporaryFile() as error_log:
             proc = subprocess.Popen(
                 command,
@@ -584,19 +633,43 @@ def encode_video(path, output_path, targets, enhance, stats):
                 stderr=error_log,
             )
 
+            def writer():
+                try:
+                    while True:
+                        buf = write_q.get()
+                        if buf is None:
+                            break
+                        proc.stdin.write(buf)
+                except Exception as exc:
+                    thread_errors.append(exc)
+                    stop_event.set()
+                finally:
+                    if proc.stdin and not proc.stdin.closed:
+                        try:
+                            proc.stdin.close()
+                        except (BrokenPipeError, OSError):
+                            pass
+
+            t_read = threading.Thread(target=reader, daemon=True)
+            t_write = threading.Thread(target=writer, daemon=True)
+            t_read.start()
+            t_write.start()
+
             try:
                 while True:
+                    with timed(stats, "decode"):
+                        frame = read_q.get()
+                    if frame is None:
+                        break
+
                     result, changed = apply_swaps(
                         frame, targets, enhance, stats
                     )
                     swapped_count += changed
 
-                    result = np.ascontiguousarray(
-                        result[:height, :width]
-                    )
-
+                    result = np.ascontiguousarray(result[:height, :width])
                     with timed(stats, "encode_write"):
-                        proc.stdin.write(result.tobytes())
+                        write_q.put(result.tobytes())
 
                     count += 1
 
@@ -615,40 +688,24 @@ def encode_video(path, output_path, targets, enhance, stats):
                             flush=True,
                         )
 
-                    with timed(stats, "decode"):
-                        ok, frame = cap.read()
-                    if not ok:
-                        break
+                    if thread_errors:
+                        raise thread_errors[0]
 
-            except (BrokenPipeError, OSError) as exc:
+            except Exception:
+                stop_event.set()
                 if proc.poll() is None:
                     proc.terminate()
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                details = ffmpeg_error(error_log)
-                raise RuntimeError(
-                    f"FFmpeg input pipe failed: {exc}\n{details}"
-                ) from exc
-
+                raise
             finally:
-                if proc.stdin and not proc.stdin.closed:
-                    try:
-                        proc.stdin.close()
-                    except (BrokenPipeError, OSError):
-                        pass
+                write_q.put(None)
+                t_read.join(timeout=15)
+                t_write.join(timeout=30)
 
-                # Clean up FFmpeg if inference failed mid-video.
-                if sys.exc_info()[0] is not None:
-                    if proc.poll() is None:
-                        proc.terminate()
-                    try:
-                        proc.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
+            if thread_errors:
+                raise RuntimeError(
+                    f"FFmpeg I/O error: {thread_errors[0]}\n"
+                    + ffmpeg_error(error_log)
+                )
 
             try:
                 return_code = proc.wait(timeout=180)
@@ -656,8 +713,7 @@ def encode_video(path, output_path, targets, enhance, stats):
                 proc.kill()
                 proc.wait()
                 raise RuntimeError(
-                    "FFmpeg did not finish within 180 seconds "
-                    "after receiving the final frame.\n"
+                    "FFmpeg did not finish within 180 seconds.\n"
                     + ffmpeg_error(error_log)
                 )
 
@@ -673,9 +729,13 @@ def encode_video(path, output_path, targets, enhance, stats):
     if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
         raise RuntimeError("FFmpeg produced an empty output file.")
 
+    actual_duration = max(count / fps, 1.0)
+    shrink_mp4_to_limit(output_path, actual_duration)
+
     print(
         f"VIDEO DONE: frames={count}, "
         f"swapped_faces={swapped_count}, "
+        f"bytes={os.path.getsize(output_path)}, "
         f"elapsed={time.perf_counter() - started:.2f}s",
         flush=True,
     )
@@ -686,7 +746,6 @@ def execute_swap(path, media_type, targets, pipeline, directory):
     if pipeline not in {"fast", "enhanced", "gfpgan", "codeformer"}:
         raise ValueError(f"Unknown pipeline: {pipeline}")
 
-    # Legacy HTML values are aliases for the same installed GPEN model.
     enhance = pipeline != "fast"
     if enhance:
         load_enhancer()
@@ -701,7 +760,7 @@ def execute_swap(path, media_type, targets, pipeline, directory):
 
         result, changed = apply_swaps(frame, targets, enhance, stats)
         ok, buffer = cv2.imencode(
-            ".jpg", result, [cv2.IMWRITE_JPEG_QUALITY, 97]
+            ".jpg", result, [cv2.IMWRITE_JPEG_QUALITY, 95]
         )
         if not ok:
             raise RuntimeError("JPEG encoding failed.")
