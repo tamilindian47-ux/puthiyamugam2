@@ -9,6 +9,18 @@ import subprocess
 import traceback
 from contextlib import contextmanager
 
+try:
+    import ml_dtypes  # noqa: F401
+except Exception:
+    print("Fixing ml_dtypes/NumPy C-API mismatch...", flush=True)
+    subprocess.check_call([
+        sys.executable, "-m", "pip", "install",
+        "--no-cache-dir", "--force-reinstall", "--no-deps",
+        "ml_dtypes==0.4.1",
+    ])
+    for mod in [k for k in list(sys.modules) if k == "ml_dtypes" or k.startswith("ml_dtypes.")]:
+        del sys.modules[mod]
+
 import cv2
 import numpy as np
 import requests
