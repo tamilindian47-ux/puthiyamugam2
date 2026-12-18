@@ -16,7 +16,7 @@ except Exception:
     subprocess.check_call([
         sys.executable, "-m", "pip", "install",
         "--no-cache-dir", "--force-reinstall", "--no-deps",
-        "ml_dtypes==0.4.1",
+        "ml_dtypes==0.5.1",
     ])
     for mod in [k for k in list(sys.modules) if k == "ml_dtypes" or k.startswith("ml_dtypes.")]:
         del sys.modules[mod]
