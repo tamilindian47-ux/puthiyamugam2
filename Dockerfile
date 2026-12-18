@@ -50,7 +50,6 @@ RUN mkdir -p /root/.insightface/models/buffalo_l && \
     rm -f /tmp/buffalo_l.zip
 
 COPY handler.py /app/handler.py
-COPY entrypoint.sh /app/entrypoint.sh
-RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
+COPY boot.py /app/boot.py
 
-ENTRYPOINT ["/app/entrypoint.sh"]
+CMD ["python3", "-u", "/app/boot.py"]
