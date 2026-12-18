@@ -614,7 +614,6 @@ def encode_video(path, output_path, targets, enhance, stats):
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
             "-b:a", f"{audio_kbps}k",
-            "-shortest",
             "-movflags", "+faststart",
             output_path,
         ]
