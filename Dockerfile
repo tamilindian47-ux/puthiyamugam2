@@ -20,10 +20,13 @@ RUN python3 -m pip install --no-cache-dir --upgrade pip && \
         "nvidia-cufft-cu12" \
         "nvidia-curand-cu12" \
         "nvidia-cudnn-cu12==9.*" \
+        "onnx==1.17.0" \
+        "ml-dtypes==0.5.1" \
+        "opencv-python-headless==4.10.0.84" \
         insightface==0.7.3 \
-        opencv-python-headless pillow requests tqdm runpod && \
-    python3 -m pip install --no-cache-dir --force-reinstall --no-deps "numpy==1.26.4" "ml_dtypes==0.4.1" && \
-    python3 -c "import numpy, ml_dtypes, onnx, onnxruntime, insightface; print('Imports OK:', numpy.__version__, ml_dtypes.__version__)"
+        pillow requests tqdm runpod && \
+    python3 -m pip install --no-cache-dir --force-reinstall --no-deps "numpy==1.26.4" && \
+    python3 -c "import numpy, ml_dtypes, onnx, onnxruntime, cv2, insightface; print('Imports OK:', numpy.__version__, ml_dtypes.__version__, onnx.__version__, cv2.__version__)"
 
 RUN mkdir -p /app/checkpoints && \
     wget --progress=dot:giga --tries=5 --timeout=60 \
