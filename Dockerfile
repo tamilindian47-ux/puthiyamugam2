@@ -2,6 +2,7 @@ FROM runpod/base:0.4.0-cuda11.8.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
+ENV HANDLER_URL="https://raw.githubusercontent.com/tamilindian47-ux/puthiyamugam2/refs/heads/main/handler.py"
 
 WORKDIR /app
 
@@ -37,9 +38,9 @@ RUN wget --tries=5 --timeout=60 -O /app/checkpoints/face_occluder.onnx \
     test -s /app/checkpoints/face_occluder.onnx
 
 RUN wget --tries=5 --timeout=60 -O /app/checkpoints/enhancer.onnx \
-      "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_512.onnx" \
+      "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_256.onnx" \
     || wget --tries=5 --timeout=60 -O /app/checkpoints/enhancer.onnx \
-      "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_256.onnx"; \
+      "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_512.onnx"; \
     test -s /app/checkpoints/enhancer.onnx
 
 RUN mkdir -p /root/.insightface/models/buffalo_l && \
@@ -49,5 +50,7 @@ RUN mkdir -p /root/.insightface/models/buffalo_l && \
     rm -f /tmp/buffalo_l.zip
 
 COPY handler.py /app/handler.py
+COPY entrypoint.sh /app/entrypoint.sh
+RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
-CMD ["python3", "-u", "/app/handler.py"]
+ENTRYPOINT ["/app/entrypoint.sh"]
